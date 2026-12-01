@@ -236,5 +236,126 @@ class HttpTest(Base):
             self.assertEqual(json.loads(r.read()), [])
 
 
+class EcoBase(Base):
+    def setUp(self):
+        super().setUp()
+        pub = self.chave.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        self.app.env['CONTROLE_ECOSSISTEMA_CHAVE'] = b64(pub)
+
+    def eco(self, metodo, caminho, corpo=None, chave=None, data=None, nonce=None, ator='dono@aggilli.test'):
+        bruto = json.dumps(corpo).encode() if corpo is not None else b''
+        data, nonce = data or str(self.agora), nonce or secrets.token_urlsafe(18)
+        msg = '\n'.join(['aggilli-ecossistema-v1', 'conecta', metodo, caminho, data, nonce, ator,
+                         hashlib.sha256(bruto).hexdigest()]).encode()
+        h = {'X-Aggilli-Data': data, 'X-Aggilli-Nonce': nonce, 'X-Aggilli-Ator': ator,
+             'X-Aggilli-Assinatura': b64((chave or self.chave).sign(msg))}
+        return self.app.ecossistema(metodo, caminho, h, bruto)
+
+    def recusa(self, status, *args, **kw):
+        with self.assertRaises(conecta.Recusa) as x:
+            self.eco(*args, **kw)
+        self.assertEqual(x.exception.status, status)
+        return str(x.exception)
+
+    def entrar(self, senha, login='ana@suporte.test'):
+        return self.app.login({'username': login, 'password': senha}, '7.7.7.7')
+
+
+class EcoAssinaturaTest(EcoBase):
+    def test_assinatura_janela_nonce_e_sem_chave(self):
+        self.assertEqual(self.eco('GET', '/ecossistema/perfis'), (200, {'sistema': 'conecta', 'perfis': {'tecnico': 'Técnico'}}))
+        self.recusa(401, 'GET', '/ecossistema/perfis', chave=Ed25519PrivateKey.generate())
+        self.recusa(401, 'GET', '/ecossistema/perfis', data=str(self.agora - 121))
+        self.recusa(401, 'GET', '/ecossistema/perfis', nonce='curto')
+        self.recusa(401, 'GET', '/ecossistema/perfis', ator='com espaço')
+        nonce = secrets.token_urlsafe(18)
+        self.eco('GET', '/ecossistema/organizacoes', nonce=nonce)
+        self.recusa(401, 'GET', '/ecossistema/organizacoes', nonce=nonce)
+        self.recusa(404, 'GET', '/ecossistema/nada')
+        del self.app.env['CONTROLE_ECOSSISTEMA_CHAVE']
+        self.recusa(404, 'GET', '/ecossistema/perfis')
+
+
+class EcoRotasTest(EcoBase):
+    def test_rotas_de_usuarios(self):
+        emp = self.criar()['id']
+        org = self.eco('GET', '/ecossistema/organizacoes')[1]['itens'][0]
+        self.assertEqual((org['id'], org['nome'], org['usuarios_ativos'], org['suspensa']), (emp, 'Suporte Ana', 1, False))
+        u = f'/ecossistema/organizacoes/{emp}/usuarios'
+        st, novo = self.eco('POST', u, {'email': 'Bia@Suporte.test', 'nome': 'Bia Lima', 'perfil': 'tecnico'})
+        self.assertEqual((st, novo['email'], novo['perfil'], novo['ativo']), (201, 'bia@suporte.test', 'tecnico', True))
+        self.assertEqual(self.entrar(novo['senha_temporaria'], 'bia@suporte.test')['type'], 'access_token')
+        self.recusa(422, 'POST', u, {'email': 'c@suporte.test', 'nome': 'C', 'perfil': 'admin'})
+        self.recusa(409, 'POST', u, {'email': 'bia@suporte.test', 'nome': 'Bia', 'perfil': 'tecnico'})
+        self.assertEqual(len(self.eco('GET', u)[1]['itens']), 2)
+        b = f"{u}/{novo['id']}"
+        self.assertEqual(self.eco('PATCH', b, {'perfil': 'tecnico'})[1]['perfil'], 'tecnico')
+        auth = 'Bearer ' + self.entrar(novo['senha_temporaria'], 'bia@suporte.test')['access_token']
+        self.assertFalse(self.eco('POST', b + '/bloquear')[1]['ativo'])
+        self.assertRaises(conecta.Recusa, self.app.usuario_atual, auth)
+        self.assertIn('incorretos', self.entrar(novo['senha_temporaria'], 'bia@suporte.test')['error'])
+        self.assertTrue(self.eco('POST', b + '/liberar')[1]['ativo'])
+        senha = self.eco('POST', b + '/senha')[1]['senha_temporaria']
+        self.assertIn('incorretos', self.entrar(novo['senha_temporaria'], 'bia@suporte.test')['error'])
+        self.assertEqual(self.entrar(senha, 'bia@suporte.test')['type'], 'access_token')
+        self.assertEqual(self.eco('DELETE', b), (200, {'id': novo['id'], 'excluido': True}))
+        self.assertEqual(len(self.eco('GET', u)[1]['itens']), 1)
+        self.recusa(404, 'POST', b + '/liberar')
+        self.recusa(404, 'GET', '/ecossistema/organizacoes/emp_naoexiste/usuarios')
+        acoes = [r[0] for r in conecta.sqlite3.connect(self.app.banco).execute('SELECT acao FROM eco_auditoria ORDER BY id')]
+        self.assertEqual(acoes, ['tecnico_criado', 'tecnico_perfil', 'tecnico_bloqueado', 'tecnico_liberado',
+                                 'tecnico_senha_redefinida', 'tecnico_excluido'])
+
+    def test_respeita_limite_de_tecnicos(self):
+        emp = self.criar()['id']
+        u = f'/ecossistema/organizacoes/{emp}/usuarios'
+        for n in (2, 3):
+            self.eco('POST', u, {'email': f't{n}@suporte.test', 'nome': f'Tec {n}', 'perfil': 'tecnico'})
+        self.assertIn('3 técnico', self.recusa(409, 'POST', u, {'email': 't4@suporte.test', 'nome': 'Tec 4', 'perfil': 'tecnico'}))
+
+
+class EcoSuspensaoTest(EcoBase):
+    def test_suspensao_barra_login_com_aviso_e_reativar_devolve(self):
+        r = self.criar()
+        senha, org = r['senha_temporaria'], f"/ecossistema/organizacoes/{r['id']}"
+        auth = 'Bearer ' + self.entrar(senha)['access_token']
+        self.recusa(422, 'POST', org + '/suspender', {'motivo': 'x'})
+        st, s = self.eco('POST', org + '/suspender', {'motivo': 'Fatura de novembro em aberto'})
+        self.assertEqual((st, s['suspensa'], s['suspensa_motivo']), (200, True, 'Fatura de novembro em aberto'))
+        self.recusa(409, 'POST', org + '/suspender', {'motivo': 'de novo, outra vez'})
+        self.assertRaises(conecta.Recusa, self.app.autorizar, auth, {})
+        self.assertEqual(self.entrar(senha)['error'], conecta.MENSAGEM_SUSPENSA)
+        self.assertIn('incorretos', self.entrar('errada')['error'])
+        self.assertTrue(self.eco('GET', '/ecossistema/organizacoes')[1]['itens'][0]['suspensa'])
+        self.assertEqual(len(self.eco('GET', org + '/usuarios')[1]['itens']), 1)
+        self.assertFalse(self.eco('POST', org + '/reativar')[1]['suspensa'])
+        self.recusa(409, 'POST', org + '/reativar')
+        self.assertEqual(self.entrar(senha)['type'], 'access_token')
+
+
+class EcoHttpTest(EcoBase):
+    def test_rota_http_assinada(self):
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), conecta.criar_handler(self.app))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close); self.addCleanup(srv.shutdown)
+        emp = self.criar()['id']
+        self.agora = int(__import__('time').time())
+        caminho, corpo = f'/ecossistema/organizacoes/{emp}/usuarios?x=1', b''
+        nonce, data, ator = secrets.token_urlsafe(18), str(self.agora), 'dono'
+        msg = '\n'.join(['aggilli-ecossistema-v1', 'conecta', 'GET', caminho, data, nonce, ator,
+                         hashlib.sha256(corpo).hexdigest()]).encode()
+        h = {'X-Aggilli-Data': data, 'X-Aggilli-Nonce': nonce, 'X-Aggilli-Ator': ator,
+             'X-Aggilli-Assinatura': b64(self.chave.sign(msg))}
+        url = f'http://127.0.0.1:{srv.server_port}/v1'
+        with urllib.request.urlopen(urllib.request.Request(url + caminho, headers=h)) as r:
+            self.assertEqual(json.loads(r.read())['itens'][0]['email'], 'ana@suporte.test')
+        with self.assertRaises(urllib.error.HTTPError) as x:
+            urllib.request.urlopen(urllib.request.Request(url + caminho, headers=h))
+        self.assertEqual((x.exception.code, json.loads(x.exception.read())), (401, {'detail': 'Pedido repetido.'}))
+        with self.assertRaises(urllib.error.HTTPError) as x:
+            urllib.request.urlopen(urllib.request.Request(url + f'/ecossistema/organizacoes/{emp}/usuarios/tec_1', method='DELETE'))
+        self.assertEqual(x.exception.code, 401)
+
+
 if __name__ == '__main__':
     unittest.main()

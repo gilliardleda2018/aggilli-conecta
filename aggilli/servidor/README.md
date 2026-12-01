@@ -9,6 +9,8 @@
   `POST /api/aggilli/autorizar` é chamado pelo programa do técnico antes de cada conexão.
 - Controle: `POST /api/aggilli/controle`, assinado com a chave Ed25519 do ecossistema
   (domínio `aggilli-conecta-clientes-v1`). Contrato no Controle em `docs/CONECTA_CLIENTES_CONTRATO.md`.
+- Usuários do ecossistema: `/v1/ecossistema/...` (protocolo `aggilli-ecossistema-v1`, comum a Pulse, Obras e MG),
+  para o Controle gerir técnicos e suspender empresas por inadimplência. Ver `ECOSSISTEMA-USUARIOS.md`.
 
 Dados em `/dados` (`/opt/conecta-auditoria/dados`): `acessos.jsonl` (o registro antigo, preservado) e `conecta.sqlite3`.
 Senhas só como hash PBKDF2; a senha temporária volta uma única vez ao Controle.
@@ -16,6 +18,7 @@ Senhas só como hash PBKDF2; a senha temporária volta uma única vez ao Control
 Configuração (ambiente do contêiner):
 - `CONECTA_CONTROLE_LICENCAS=1` liga a rota do Controle (sem isso responde 503).
 - `CONECTA_CONTROLE_CHAVE_PUBLICA=<chave pública do ecossistema, base64url, 43 caracteres>`.
+- `CONTROLE_ECOSSISTEMA_CHAVE=<a mesma chave pública>` liga `/v1/ecossistema/...` (sem ela, 404).
 
 Limite: a trava fica no programa do técnico e no login deste servidor. O servidor de conexão do RustDesk gratuito
 não sabe recusar um programa modificado; programas do técnico antigos (antes desta versão) continuam conectando.
