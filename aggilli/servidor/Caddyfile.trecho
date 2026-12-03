@@ -11,3 +11,16 @@
 		}
 		respond 403
 	}
+
+	# Usuários do ecossistema (aggilli-ecossistema-v1): mesma trava por IP do Controle, também ANTES de "handle /api/*".
+	@ecossistema_rota path /v1/ecossistema/*
+	handle @ecossistema_rota {
+		@do_controle_eco remote_ip 184.192.102.90
+		handle @do_controle_eco {
+			request_body {
+				max_size 16KB
+			}
+			reverse_proxy 127.0.0.1:8070
+		}
+		respond 403
+	}

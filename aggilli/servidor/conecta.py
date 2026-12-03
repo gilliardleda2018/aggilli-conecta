@@ -8,6 +8,7 @@ Técnicos e licença (Conecta · Clientes no Controle):
   POST /api/login, /api/currentUser, /api/logout -> login do programa do técnico (formato do RustDesk)
   POST /api/aggilli/autorizar                    -> o programa do técnico pergunta antes de cada conexão
   POST /api/aggilli/controle                     -> pedidos assinados pelo Controle (Ed25519 do ecossistema)
+  /v1/ecossistema/...                            -> usuários do ecossistema (aggilli-ecossistema-v1), ECOSSISTEMA-USUARIOS.md
 
 Cada cliente é uma empresa com técnicos (login e senha). A empresa tem teste de 7 dias ou plano pago; vencida ou
 cancelada, o técnico não entra e não conecta. Liberar e renovar só com cobrança paga de verdade confirmada pelo Controle.
@@ -42,6 +43,9 @@ NONCES_AUDIT = {}  # o programa pode reenviar o mesmo aviso de auditoria
 FALHAS = {}        # (login, ip) -> [instantes das falhas]
 MENSAGEM_BLOQUEIO = ('A licença do Aggilli Conecta da sua empresa está vencida ou cancelada. '
                      'Fale com a Aggilli para regularizar.')
+MENSAGEM_SUSPENSA = 'Acesso suspenso por pendência financeira; fale com a Aggilli.'
+ECO_VERSAO, ECO_SISTEMA, ECO_JANELA = 'aggilli-ecossistema-v1', 'conecta', 120
+ECO_PERFIS = {'tecnico': 'Técnico'}
 
 
 class Recusa(Exception):
@@ -263,6 +267,12 @@ CREATE INDEX IF NOT EXISTS autorizacoes_id ON autorizacoes(rustdesk_id, quando);
 CREATE TABLE IF NOT EXISTS eventos(id TEXT PRIMARY KEY, hash TEXT NOT NULL, empresa TEXT, criado_em INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cobrancas(id TEXT PRIMARY KEY, empresa TEXT NOT NULL, evento TEXT NOT NULL, criado_em INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS nonces(id TEXT PRIMARY KEY, criado_em INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS eco_nonces(id TEXT PRIMARY KEY, criado_em INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS eco_suspensoes(empresa TEXT PRIMARY KEY REFERENCES empresas(id), motivo TEXT NOT NULL,
+  ator TEXT NOT NULL, criado_em INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS eco_excluidos(tecnico TEXT PRIMARY KEY REFERENCES tecnicos(id), criado_em INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS eco_auditoria(id INTEGER PRIMARY KEY AUTOINCREMENT, quando INTEGER NOT NULL, ator TEXT NOT NULL,
+  acao TEXT NOT NULL, empresa TEXT NOT NULL, alvo TEXT, motivo TEXT);
 '''
 
 
@@ -311,6 +321,8 @@ class Conecta:
             FALHAS.pop(chave, None)
         with self._db() as c:
             e = c.execute('SELECT * FROM empresas WHERE id=?', (t['empresa'],)).fetchone()
+            if c.execute('SELECT 1 FROM eco_suspensoes WHERE empresa=?', (t['empresa'],)).fetchone():
+                return {'error': MENSAGEM_SUSPENSA}
             if bloqueada(e, agora):
                 return {'error': MENSAGEM_BLOQUEIO}
             token = secrets.token_urlsafe(32)
@@ -577,6 +589,207 @@ class Conecta:
                         s['tecnico_login'], s['empresa'] = q['login'], q['nome']
         return lista
 
+    # Ecossistema (aggilli-ecossistema-v1): o Controle gere os técnicos de qualquer empresa -------------------------
+    def ecossistema(self, metodo, caminho, cabecalhos, corpo):
+        """`caminho` começa em /ecossistema e traz a query, como foi assinado. Devolve (status, resposta)."""
+        chave = str(self.env.get('CONTROLE_ECOSSISTEMA_CHAVE') or '').strip()
+        rota = _eco_rota(metodo, caminho.split('?')[0])
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}', chave) or rota is None:
+            raise Recusa(404, 'Não encontrado.')
+        h = lambda n: str(cabecalhos.get(n) or '')
+        data, nonce, ator = h('X-Aggilli-Data'), h('X-Aggilli-Nonce'), h('X-Aggilli-Ator')
+        if not re.fullmatch(r'\d{1,12}', data) or not re.fullmatch(r'[A-Za-z0-9_-]{16,64}', nonce) \
+                or not re.fullmatch(r'[A-Za-z0-9_.@-]{1,80}', ator):
+            raise Recusa(401, 'Cabeçalhos do Controle ausentes ou inválidos.')
+        agora = self.relogio()
+        if abs(agora - int(data)) > ECO_JANELA:
+            raise Recusa(401, 'Pedido fora da janela de 2 minutos.')
+        msg = '\n'.join([ECO_VERSAO, ECO_SISTEMA, metodo, caminho, data, nonce, ator, hashlib.sha256(corpo).hexdigest()])
+        try:
+            ok = ed25519_verifica(_b64(chave), msg.encode(), _b64(h('X-Aggilli-Assinatura')))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise Recusa(401, 'Assinatura do Controle inválida.')
+        with self._db() as c:
+            c.execute('DELETE FROM eco_nonces WHERE criado_em<?', (agora - 600,))
+            try:
+                c.execute('INSERT INTO eco_nonces VALUES(?,?)', (nonce, agora))
+            except sqlite3.IntegrityError:
+                raise Recusa(401, 'Pedido repetido.') from None
+        nome, org, uid = rota
+        dados = {}
+        if nome in ('suspender', 'criar', 'alterar'):
+            try:
+                dados = json.loads(corpo or b'{}')
+            except ValueError:
+                dados = None
+            if not isinstance(dados, dict):
+                raise Recusa(422, 'O corpo deve ser um objeto JSON.')
+        if nome == 'perfis':
+            return 200, {'sistema': ECO_SISTEMA, 'perfis': ECO_PERFIS}
+        if nome == 'organizacoes':
+            return 200, self._eco_organizacoes()
+        with TRAVA, self._db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            e = c.execute('SELECT * FROM empresas WHERE id=?', (org,)).fetchone()
+            if e is None:
+                raise Recusa(404, 'Empresa não encontrada.')
+            r = getattr(self, '_eco_' + nome)(c, e, uid, dados, 'controle:' + ator, agora)
+        return (201 if nome == 'criar' else 200), r
+
+    def _eco_organizacoes(self):
+        with self._db() as c:
+            linhas = c.execute('''SELECT e.id, e.nome, s.motivo, s.criado_em suspensa_em,
+                                  (SELECT COUNT(*) FROM tecnicos t WHERE t.empresa=e.id AND t.ativo=1) ativos
+                                  FROM empresas e LEFT JOIN eco_suspensoes s ON s.empresa=e.id ORDER BY e.nome''').fetchall()
+        return {'itens': [{'id': e['id'], 'slug': e['id'], 'nome': e['nome'], 'usuarios_ativos': e['ativos'],
+                           'suspensa': e['motivo'] is not None, 'suspensa_motivo': e['motivo'],
+                           'suspensa_em': _iso(e['suspensa_em'])} for e in linhas]}
+
+    @staticmethod
+    def _eco_dados(t):
+        # O técnico não troca a senha pelo programa: a temporária vale até o Controle gerar outra.
+        return {'id': t['id'], 'email': t['email'], 'nome': t['nome'], 'perfil': 'tecnico', 'ativo': bool(t['ativo']),
+                'troca_de_senha_pendente': False}
+
+    def _eco_auditar(self, c, quem, acao, e, alvo=None, motivo=None):
+        c.execute('INSERT INTO eco_auditoria(quando, ator, acao, empresa, alvo, motivo) VALUES(?,?,?,?,?,?)',
+                  (self.relogio(), quem, acao, e['id'], alvo, motivo))
+
+    @staticmethod
+    def _eco_tecnico(c, e, uid):
+        t = c.execute('SELECT * FROM tecnicos WHERE id=? AND empresa=? AND id NOT IN (SELECT tecnico FROM eco_excluidos)',
+                      (uid, e['id'])).fetchone()
+        if t is None:
+            raise Recusa(404, 'Técnico não encontrado nesta empresa.')
+        return t
+
+    @staticmethod
+    def _eco_vaga(c, e):
+        if c.execute('SELECT COUNT(*) FROM tecnicos WHERE empresa=? AND ativo=1', (e['id'],)).fetchone()[0] >= e['tecnicos']:
+            raise Recusa(409, f"A empresa já usa os {e['tecnicos']} técnico(s) contratados.")
+
+    @staticmethod
+    def _eco_esquecer_falhas(login):
+        for k in [k for k in FALHAS if k[0] == login]:
+            del FALHAS[k]
+
+    def _eco_suspender(self, c, e, uid, dados, quem, agora):
+        motivo = str(dados.get('motivo') or '').strip()
+        if not 5 <= len(motivo) <= 300:
+            raise Recusa(422, 'Informe o motivo da suspensão (5 a 300 caracteres).')
+        if c.execute('SELECT 1 FROM eco_suspensoes WHERE empresa=?', (e['id'],)).fetchone():
+            raise Recusa(409, 'A empresa já está suspensa.')
+        c.execute('INSERT INTO eco_suspensoes VALUES(?,?,?,?)', (e['id'], motivo, quem, agora))
+        c.execute('DELETE FROM tokens WHERE tecnico IN (SELECT id FROM tecnicos WHERE empresa=?)', (e['id'],))
+        self._eco_auditar(c, quem, 'empresa_suspensa', e, motivo=motivo)
+        return {'id': e['id'], 'suspensa': True, 'suspensa_motivo': motivo, 'suspensa_em': _iso(agora)}
+
+    def _eco_reativar(self, c, e, uid, dados, quem, agora):
+        if not c.execute('DELETE FROM eco_suspensoes WHERE empresa=?', (e['id'],)).rowcount:
+            raise Recusa(409, 'A empresa não está suspensa.')
+        self._eco_auditar(c, quem, 'empresa_reativada', e)
+        return {'id': e['id'], 'suspensa': False, 'suspensa_motivo': None, 'suspensa_em': None}
+
+    def _eco_usuarios(self, c, e, uid, dados, quem, agora):
+        return {'itens': [self._eco_dados(t) for t in c.execute(
+            'SELECT * FROM tecnicos WHERE empresa=? AND id NOT IN (SELECT tecnico FROM eco_excluidos) ORDER BY criado_em',
+            (e['id'],))]}
+
+    def _eco_criar(self, c, e, uid, dados, quem, agora):
+        if dados.get('perfil') not in ECO_PERFIS:
+            raise Recusa(422, 'Perfil inválido.')
+        email, nome = _email(dados.get('email')), _texto(dados.get('nome'), 'o nome do técnico')
+        if bloqueada(e, agora):
+            raise Recusa(409, 'Empresa vencida ou cancelada: regularize antes de adicionar técnicos.')
+        t = c.execute('SELECT * FROM tecnicos WHERE login=?', (email,)).fetchone()
+        excluido = t is not None and c.execute('SELECT 1 FROM eco_excluidos WHERE tecnico=?', (t['id'],)).fetchone()
+        if t is not None and (t['empresa'] != e['id'] or not excluido):
+            raise Recusa(409, 'Este e-mail já é login de um técnico' + (' desta empresa.' if t['empresa'] == e['id'] else
+                                                                        ' de outra empresa.'))
+        self._eco_vaga(c, e)
+        if t is None:
+            tec, senha = self._novo_tecnico(c, e['id'], {'email': email, 'nome': nome}, agora)
+            tid = tec['id']
+        else:
+            senha, tid = senha_temporaria(), t['id']
+            c.execute('DELETE FROM eco_excluidos WHERE tecnico=?', (tid,))
+            c.execute('UPDATE tecnicos SET nome=?, senha=?, ativo=1 WHERE id=?', (nome, hash_senha(senha), tid))
+            self._eco_esquecer_falhas(email)
+        self._eco_auditar(c, quem, 'tecnico_criado', e, tid)
+        t = c.execute('SELECT * FROM tecnicos WHERE id=?', (tid,)).fetchone()
+        return {**self._eco_dados(t), 'senha_temporaria': senha}
+
+    def _eco_alterar(self, c, e, uid, dados, quem, agora):
+        t = self._eco_tecnico(c, e, uid)
+        if dados.get('perfil') not in ECO_PERFIS:
+            raise Recusa(422, 'Perfil inválido.')
+        self._eco_auditar(c, quem, 'tecnico_perfil', e, uid, dados['perfil'])
+        return self._eco_dados(t)
+
+    def _eco_bloquear(self, c, e, uid, dados, quem, agora):
+        self._eco_tecnico(c, e, uid)
+        c.execute('UPDATE tecnicos SET ativo=0 WHERE id=?', (uid,))
+        c.execute('DELETE FROM tokens WHERE tecnico=?', (uid,))
+        self._eco_auditar(c, quem, 'tecnico_bloqueado', e, uid)
+        return self._eco_dados(c.execute('SELECT * FROM tecnicos WHERE id=?', (uid,)).fetchone())
+
+    def _eco_liberar(self, c, e, uid, dados, quem, agora):
+        t = self._eco_tecnico(c, e, uid)
+        if not t['ativo']:
+            self._eco_vaga(c, e)
+        c.execute('UPDATE tecnicos SET ativo=1 WHERE id=?', (uid,))
+        self._eco_esquecer_falhas(t['login'])
+        self._eco_auditar(c, quem, 'tecnico_liberado', e, uid)
+        return self._eco_dados(c.execute('SELECT * FROM tecnicos WHERE id=?', (uid,)).fetchone())
+
+    def _eco_senha(self, c, e, uid, dados, quem, agora):
+        t = self._eco_tecnico(c, e, uid)
+        senha = senha_temporaria()
+        c.execute('UPDATE tecnicos SET senha=? WHERE id=?', (hash_senha(senha), uid))
+        c.execute('DELETE FROM tokens WHERE tecnico=?', (uid,))
+        self._eco_esquecer_falhas(t['login'])
+        self._eco_auditar(c, quem, 'tecnico_senha_redefinida', e, uid)
+        return {**self._eco_dados(t), 'senha_temporaria': senha}
+
+    def _eco_excluir(self, c, e, uid, dados, quem, agora):
+        self._eco_tecnico(c, e, uid)
+        c.execute('INSERT INTO eco_excluidos VALUES(?,?)', (uid, agora))
+        c.execute('UPDATE tecnicos SET ativo=0 WHERE id=?', (uid,))
+        c.execute('DELETE FROM tokens WHERE tecnico=?', (uid,))
+        self._eco_auditar(c, quem, 'tecnico_excluido', e, uid)
+        return {'id': uid, 'excluido': True}
+
+
+_ECO_ID = r'([A-Za-z0-9_-]{1,64})'
+_ECO_U = rf'/ecossistema/organizacoes/{_ECO_ID}/usuarios'
+_ECO_ROTAS = [
+    ('GET', r'/ecossistema/perfis', 'perfis'),
+    ('GET', r'/ecossistema/organizacoes', 'organizacoes'),
+    ('POST', rf'/ecossistema/organizacoes/{_ECO_ID}/suspender', 'suspender'),
+    ('POST', rf'/ecossistema/organizacoes/{_ECO_ID}/reativar', 'reativar'),
+    ('GET', _ECO_U, 'usuarios'),
+    ('POST', _ECO_U, 'criar'),
+    ('PATCH', _ECO_U + f'/{_ECO_ID}', 'alterar'),
+    ('DELETE', _ECO_U + f'/{_ECO_ID}', 'excluir'),
+    ('POST', _ECO_U + f'/{_ECO_ID}/bloquear', 'bloquear'),
+    ('POST', _ECO_U + f'/{_ECO_ID}/liberar', 'liberar'),
+    ('POST', _ECO_U + f'/{_ECO_ID}/senha', 'senha'),
+]
+
+
+def _eco_rota(metodo, caminho):
+    for m, padrao, nome in _ECO_ROTAS:
+        x = re.fullmatch(padrao, caminho)
+        if x and m == metodo:
+            return (nome, *x.groups(), None, None)[:3]
+    return None
+
+
+def _iso(instante):
+    return datetime.fromtimestamp(instante, timezone.utc).isoformat(timespec='seconds') if instante else None
+
 
 MODOS = {'0': 'Controle da tela', '1': 'Arquivos', '2': 'Encaminhamento de porta', '3': 'Câmera', '4': 'Terminal'}
 
@@ -618,7 +831,35 @@ def criar_handler(app):
         def _ip(self):
             return (self.headers.get('X-Forwarded-For') or '').split(',')[0].strip()[:60] or self.client_address[0]
 
+        def _ecossistema(self, metodo):
+            try:
+                tamanho = int(self.headers.get('Content-Length') or 0)
+            except ValueError:
+                tamanho = -1
+            if not 0 <= tamanho <= MAX_CORPO:
+                return self._responder(413, {'detail': 'Corpo grande demais.'})
+            bruto = self.rfile.read(tamanho) if tamanho else b''
+            try:
+                status, corpo = app.ecossistema(metodo, self.path[len('/v1'):], self.headers, bruto)
+            except Recusa as r:
+                status, corpo = r.status, {'detail': str(r)}
+            except Exception:
+                status, corpo = 500, {'detail': 'Não foi possível concluir.'}
+            return self._responder(status, corpo)
+
+        def do_PATCH(self):
+            if self.path.startswith('/v1/ecossistema/'):
+                return self._ecossistema('PATCH')
+            return self._responder(404, {})
+
+        def do_DELETE(self):
+            if self.path.startswith('/v1/ecossistema/'):
+                return self._ecossistema('DELETE')
+            return self._responder(404, {})
+
         def do_POST(self):
+            if self.path.startswith('/v1/ecossistema/'):
+                return self._ecossistema('POST')
             tamanho = int(self.headers.get('Content-Length') or 0)
             if tamanho > MAX_CORPO:
                 return self._responder(413, {'erro': 'grande demais'})
@@ -653,6 +894,8 @@ def criar_handler(app):
                 return self._responder(500, {'error': 'Não foi possível concluir.'})
 
         def do_GET(self):
+            if self.path.startswith('/v1/ecossistema/'):
+                return self._ecossistema('GET')
             rota = self.path.split('?')[0]
             if rota == '/registro.json':
                 return self._responder(200, {'gerado_em': datetime.now(timezone.utc).isoformat(timespec='seconds'),
